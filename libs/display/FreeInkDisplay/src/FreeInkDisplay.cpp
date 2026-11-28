@@ -654,6 +654,14 @@ void FreeInkDisplay::displayBuffer(RefreshMode mode, bool turnOffScreen) {
   Serial.printf("[EPD] displayBuffer mode=%d off=%d\n", (int)mode, (int)turnOffScreen);
 #endif
   syncPendingAsync();
+#ifndef EINK_DISPLAY_SINGLE_BUFFER_MODE
+  // A periodic UI redraw can produce precisely the displayed frame. Do not
+  // activate the glass again for it. Preserve explicit cleans, polarity changes
+  // and unproven post-restore baselines; never spend another framebuffer.
+  if (BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4 && mode == FAST_REFRESH &&
+      !_inversionDirty && !_redBaselineAuthoritative && _redRamSynced && frameBuffer && frameBufferActive &&
+      memcmp(frameBuffer, frameBufferActive, bufferSize) == 0) return;
+#endif
   if (_inversionDirty && mode == FAST_REFRESH) {
     mode = HALF_REFRESH;
   }
@@ -703,6 +711,17 @@ void FreeInkDisplay::displayAsyncImpl(RefreshMode mode, bool turnOffScreen, bool
     displayBuffer(mode, turnOffScreen);
     return;
   }
+#ifndef EINK_DISPLAY_SINGLE_BUFFER_MODE
+  // A released X4 has no immutable host copy to retain until displayFinish().
+  // Its asynchronous SSD1677 path leaves RED at the previous baseline; the
+  // next single-buffer FAST would then reuse an older page. Finish the same
+  // FAST waveform synchronously so the driver's normal post-refresh resync
+  // runs before callers are allowed to overwrite the only framebuffer.
+  if (BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4 && !frameBufferActive) {
+    displayBuffer(mode, turnOffScreen);
+    return;
+  }
+#endif
   DisplayPmLock pmLock;
   syncPendingAsync();
 #ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
@@ -757,6 +776,14 @@ void FreeInkDisplay::displayAsyncImpl(RefreshMode mode, bool turnOffScreen, bool
 // ============================================================================
 
 void FreeInkDisplay::triggerDisplay(RefreshMode mode, bool turnOffScreen) {
+#ifndef EINK_DISPLAY_SINGLE_BUFFER_MODE
+  // See displayAsyncImpl(): no resident previous-frame copy means there is
+  // nothing stable for a deferred X4 baseline resync to read at completion.
+  if (BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4 && !frameBufferActive) {
+    displayBuffer(mode, turnOffScreen);
+    return;
+  }
+#endif
   cancelGrayscalePass();
   _grayPassFailed = false;
   if (_inverted || _inversionDirty) {
@@ -825,6 +852,10 @@ void FreeInkDisplay::syncRedRamFromFrameBuffer() {
   // this; the normal per-page path relies on the driver's own `prev` write, so this adds
   // no per-refresh SPI cost.
   syncPendingAsync();  // never touch RED while a waveform is still reading it
+  // After realloc/return, active was copied from the writable scratch frame,
+  // not from glass. RED is explicitly authoritative until the first paint;
+  // reseeding it from this unproven host copy destroys the only valid baseline.
+  if (_redBaselineAuthoritative) return;
   const uint8_t* onScreen = frameBufferActive ? frameBufferActive : frameBuffer;
   if (onScreen) {
     if (_inverted) invertBytes(const_cast<uint8_t*>(onScreen), bufferSize);
@@ -862,6 +893,15 @@ void FreeInkDisplay::displayWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t 
   _driver->displayWindow(_bus, frameBuffer, nullptr, x, y, w, h, turnOffScreen);
   _shadowValid = false;
 #else
+  // realloc/return copies the writable frame into active only as a best-effort
+  // seed. It must not be sent to RED as a window's previous image: outside the
+  // window it may not match glass. Re-establish the complete target once with
+  // an absolute clean; subsequent windows retain the normal FAST path.
+  if (BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4 && _redBaselineAuthoritative && frameBuffer &&
+      x % 8 == 0 && w % 8 == 0 && x + w <= displayWidth && y + h <= displayHeight) {
+    displayBuffer(HALF_REFRESH, turnOffScreen);
+    return;
+  }
   _driver->displayWindow(_bus, frameBuffer, frameBufferActive, x, y, w, h, turnOffScreen);
 #if FREEINK_DEVICE_X4
   // A window update leaves the roles of the two host buffers unchanged.
@@ -1057,6 +1097,7 @@ void FreeInkDisplay::cleanupGrayscaleWithPreviousBuffer() {
 #endif
 
 void FreeInkDisplay::requestResync(uint8_t settlePasses) {
+  _redRamSynced = false;  // An explicit clean must not be skipped as an identical FAST frame.
   if (_driver) _driver->requestResync(settlePasses);
 }
 
@@ -1169,5 +1210,11 @@ void FreeInkDisplay::saveFrameBufferAsPBM(const char* filename) {
   (void)filename;
 #endif
 }
+
+}  // namespace freeink
+
+namespace freeink {
+uint8_t FreeInkDisplay::getLastActivationByte() const { return _driver ? _driver->lastActivationByte() : 0; }
+uint32_t FreeInkDisplay::getActivationCounter() const { return _driver ? _driver->activationCounter() : 0; }
 
 }  // namespace freeink

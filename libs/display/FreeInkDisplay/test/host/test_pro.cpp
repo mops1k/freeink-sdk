@@ -642,6 +642,186 @@ static void testMetalio() {
   assert(lastRegister(bus, 0x10) == 0x03);
 }
 
+// No-op UI updates must not activate the glass; explicit cleans still do.
+static void testX4IdenticalFastAndActivationDiagnostics() {
+#ifndef EINK_DISPLAY_SINGLE_BUFFER_MODE
+  const auto originalBoard = BoardConfig::ACTIVE.board;
+  BoardConfig::ACTIVE.board = BoardConfig::Board::XteinkX4;
+  Ssd1677Driver driver;
+  FreeInkDisplay display(1,2,3,4,5,6);
+  display._driver=&driver;display.begin();
+  const auto a=frame(23), b=frame(67);
+  std::memcpy(display.getFrameBuffer(),a.data(),a.size());
+  display.displayBuffer(FreeInkDisplay::HALF_REFRESH);
+  const auto initial=display.getActivationCounter();
+  assert(initial>0 && display.getLastActivationByte()==0xd7);
+  std::memcpy(display.getFrameBuffer(),a.data(),a.size());
+  display._bus.clear();
+  display.displayBuffer(FreeInkDisplay::FAST_REFRESH);
+  assert(display.getActivationCounter()==initial && display._bus.writes.empty());
+  display.displayBuffer(FreeInkDisplay::HALF_REFRESH);
+  assert(display.getActivationCounter()==initial+1 && display.getLastActivationByte()==0xd7);
+  std::memcpy(display.getFrameBuffer(),b.data(),b.size());
+  display.displayBuffer(FreeInkDisplay::FAST_REFRESH);
+  assert(display.getActivationCounter()==initial+2 && display.getLastActivationByte()==0xfc);
+  // The power-only 0x03 command must not replace the pixel-activation diagnostic.
+  std::memcpy(display.getFrameBuffer(),a.data(),a.size());
+  display.displayBuffer(FreeInkDisplay::FAST_REFRESH,true);
+  assert(display.getActivationCounter()==initial+3 && display.getLastActivationByte()==0xfc);
+  display.requestResync();
+  std::memcpy(display.getFrameBuffer(),a.data(),a.size());
+  display._bus.clear();
+  display.displayBuffer(FreeInkDisplay::FAST_REFRESH);
+  assert(display.getActivationCounter()==initial+4); // explicit resync cannot be skipped
+  BoardConfig::ACTIVE.board=originalBoard;
+#endif
+}
+
+// Runtime single-buffer X4 must keep the same FAST waveform while retaining
+// the actual submitted frame before the caller overwrites its only buffer.
+static void testX4ReleasedAsyncBaseline() {
+#ifndef EINK_DISPLAY_SINGLE_BUFFER_MODE
+  const auto originalBoard = BoardConfig::ACTIVE.board;
+  BoardConfig::ACTIVE.board = BoardConfig::Board::XteinkX4;
+  const auto a=frame(11), b=frame(52), c=frame(93), next=frame(134), scratch=frame(175);
+  for (bool asyncApi : {false,true}) {
+    Ssd1677Driver driver;
+    FreeInkDisplay display(1,2,3,4,5,6);
+    display._driver=&driver;display.begin();
+    std::memcpy(display.getFrameBuffer(),a.data(),a.size());
+    display.displayBuffer(FreeInkDisplay::HALF_REFRESH);
+    std::memcpy(display.getFrameBuffer(),b.data(),b.size());
+    display.triggerDisplay(FreeInkDisplay::FAST_REFRESH,false);
+    assert(display.isRefreshPending()); // ordinary dual-buffer overlap survives
+    display.completeDisplay();
+    assert(lastPlane(display._bus,0x26)==a); // normal dual-buffer RED is older
+    display.syncRedRamFromFrameBuffer();
+    assert(lastPlane(display._bus,0x26)==b);
+    assert(display.releaseSecondaryBuffer());
+    display.setSingleBufferFastDiff(true);
+    display._bus.clear();
+    std::memcpy(display.getFrameBuffer(),c.data(),c.size());
+    if(asyncApi)display.displayBufferAsync(FreeInkDisplay::FAST_REFRESH);
+    else display.triggerDisplay(FreeInkDisplay::FAST_REFRESH,false);
+    assert(!display.isRefreshPending());
+    assert(lastRegister(display._bus,0x22)==0xfc); // no forced HALF/flash
+    assert(lastPlane(display._bus,0x24)==c && lastPlane(display._bus,0x26)==c);
+    std::memcpy(display.getFrameBuffer(),next.data(),next.size());
+    display.completeDisplay();
+    assert(lastPlane(display._bus,0x26)==c); // caller overwrite cannot change glass baseline
+    display.triggerDisplay(FreeInkDisplay::FAST_REFRESH,false);
+    assert(!display.isRefreshPending() && lastPlane(display._bus,0x26)==next);
+    std::memcpy(display.getFrameBuffer(),scratch.data(),scratch.size());
+    assert(display.reallocSecondaryBuffer());
+    assert(display._redBaselineAuthoritative);
+    display._bus.clear();
+    display.syncRedRamFromFrameBuffer();
+    assert(display._bus.writes.empty()); // never seed from the unproven restored copy
+    assert(display._redBaselineAuthoritative);
+    display.triggerDisplay(FreeInkDisplay::FAST_REFRESH,false);
+    assert(display.isRefreshPending()); // restored dual-buffer is deferred again
+    assert(lastPlane(display._bus,0x24)==scratch);
+    for(const auto& write:display._bus.writes) assert(write.command!=0x26);
+    display.completeDisplay();
+    assert(!display._redBaselineAuthoritative);
+  }
+  BoardConfig::ACTIVE.board=originalBoard;
+#endif
+}
+
+static void testX4RestoredWindowBaseline() {
+#ifndef EINK_DISPLAY_SINGLE_BUFFER_MODE
+  const auto originalBoard=BoardConfig::ACTIVE.board;
+  BoardConfig::ACTIVE.board=BoardConfig::Board::XteinkX4;
+  Ssd1677Driver driver;FreeInkDisplay display(1,2,3,4,5,6);
+  display._driver=&driver;display.begin();
+  const auto a=frame(12), b=frame(57);
+  std::memcpy(display.getFrameBuffer(),a.data(),a.size());
+  display.displayBuffer(FreeInkDisplay::HALF_REFRESH);
+  display.syncRedRamFromFrameBuffer();assert(display.releaseSecondaryBuffer());
+  std::memcpy(display.getFrameBuffer(),b.data(),b.size());
+  assert(display.reallocSecondaryBuffer() && display._redBaselineAuthoritative);
+  display._bus.clear();
+  display.displayWindow(200,0,600,480,false);
+  assert(lastRegister(display._bus,0x22)==0xd7);
+  assert(lastPlane(display._bus,0x24)==b && lastPlane(display._bus,0x26)==b);
+  assert(!display._redBaselineAuthoritative);
+  assert(std::equal(b.begin(),b.end(),display.frameBufferActive));
+  // Only the first window after restore needs the absolute clean.
+  std::memcpy(display.getFrameBuffer(),b.data(),b.size());
+  display.getFrameBuffer()[0]^=0xff;
+  const uint8_t changed=display.getFrameBuffer()[0];
+  display._bus.clear();display.displayWindow(0,0,8,1,false);
+  assert(lastRegister(display._bus,0x22)==0xfc);
+  assert(lastPlane(display._bus,0x26)==b);
+  assert(lastPlane(display._bus,0x24)==Bytes{changed});
+  assert(display.frameBufferActive[0]==changed);
+  assert(std::equal(b.begin()+1,b.end(),display.frameBufferActive+1));
+  BoardConfig::ACTIVE.board=originalBoard;
+#endif
+}
+
+
+// The quiet-X4 profile changes only the FAST activation. Exercise the real
+// SSD1677 RAM writes, not an emulator of the facade's refresh policy.
+static void testX4QuietDuWaveform() {
+  auto cfg=ssd1677DefaultConfig();
+  cfg.fastSeqOverride=0; // exactly fastDuRefreshShortcut(defaultConfig)
+  const auto a=frame(24), b=frame(65), c=frame(106), overwrite=frame(147);
+  for(bool asyncApi:{false,true}) {
+    EpdBus bus; Ssd1677Driver driver(cfg);driver.begin(bus);
+    driver.display(bus,a.data(),nullptr,RefreshMode::Half,false);
+    assert(driver.lastActivationByte()==0xd7);
+    bus.clear();
+    if(asyncApi) {
+      assert(driver.displayStart(bus,b.data(),a.data(),RefreshMode::Fast,false));
+      driver.displayFinish(bus,b.data());
+    } else driver.display(bus,b.data(),a.data(),RefreshMode::Fast,false);
+    const auto activation=driver.lastActivationByte();
+    assert((activation&0x3f)==0x1c); // first rail enable may add 0xc0
+    assert(lastPlane(bus,0x24)==b && lastPlane(bus,0x26)==a);
+    for(const auto& write:bus.writes)
+      if(write.command==0x22 && !write.bytes.empty()) assert(write.bytes[0]!=0xd7 && write.bytes[0]!=0xf7);
+    bus.clear();
+    driver.display(bus,c.data(),nullptr,RefreshMode::Fast,false);
+    assert((driver.lastActivationByte()&0x3f)==0x1c);
+    assert(lastPlane(bus,0x24)==c && lastPlane(bus,0x26)==c);
+    bus.clear();driver.display(bus,b.data(),c.data(),RefreshMode::Half,false);
+    assert(driver.lastActivationByte()==0xd7); // explicit cleans remain available
+  }
+#ifndef EINK_DISPLAY_SINGLE_BUFFER_MODE
+  const auto originalBoard=BoardConfig::ACTIVE.board;
+  BoardConfig::ACTIVE.board=BoardConfig::Board::XteinkX4;
+  for(bool asyncApi:{false,true}) {
+    Ssd1677Driver driver(cfg);FreeInkDisplay display(1,2,3,4,5,6);
+    display._driver=&driver;display.begin();
+    std::memcpy(display.getFrameBuffer(),a.data(),a.size());
+    display.displayBuffer(FreeInkDisplay::HALF_REFRESH);
+    std::memcpy(display.getFrameBuffer(),b.data(),b.size());
+    display.triggerDisplay(FreeInkDisplay::FAST_REFRESH,false);
+    assert(display.isRefreshPending());
+    assert((display.getLastActivationByte()&0x3f)==0x1c);
+    assert(lastPlane(display._bus,0x24)==b && lastPlane(display._bus,0x26)==a);
+    display.completeDisplay();display.syncRedRamFromFrameBuffer();
+    assert(lastPlane(display._bus,0x26)==b && display.releaseSecondaryBuffer());
+    display.setSingleBufferFastDiff(true);display._bus.clear();
+    std::memcpy(display.getFrameBuffer(),c.data(),c.size());
+    if(asyncApi)display.displayBufferAsync(FreeInkDisplay::FAST_REFRESH);
+    else display.triggerDisplay(FreeInkDisplay::FAST_REFRESH,false);
+    assert(!display.isRefreshPending());
+    assert((display.getLastActivationByte()&0x3f)==0x1c);
+    assert(lastPlane(display._bus,0x24)==c && lastPlane(display._bus,0x26)==c);
+    std::memcpy(display.getFrameBuffer(),overwrite.data(),overwrite.size());
+    display.completeDisplay();assert(lastPlane(display._bus,0x26)==c);
+    display.triggerDisplay(FreeInkDisplay::FAST_REFRESH,false);
+    assert((display.getLastActivationByte()&0x3f)==0x1c);
+    assert(lastPlane(display._bus,0x24)==overwrite && lastPlane(display._bus,0x26)==overwrite);
+    display.displayBuffer(FreeInkDisplay::HALF_REFRESH);assert(display.getLastActivationByte()==0xd7);
+  }
+  BoardConfig::ACTIVE.board=originalBoard;
+#endif
+}
+
 int main(int argc, char** argv) {
   if (argc > 1 && std::strcmp(argv[1], "metalio") == 0) {
     testMetalio();
@@ -667,6 +847,10 @@ int main(int argc, char** argv) {
   testStream<Uc8179Driver>(true,0);
   testStream<Uc8279X4Driver>(false,120);
   testSsd();
+  testX4QuietDuWaveform();
+  testX4IdenticalFastAndActivationDiagnostics();
+  testX4ReleasedAsyncBaseline();
+  testX4RestoredWindowBaseline();
   testSsdWindowRetainsBackground();
   testAsyncFrame<Uc8179Driver>();
   testAsyncFrame<Uc8279X4Driver>();

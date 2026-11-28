@@ -280,6 +280,8 @@ class FreeInkDisplay {
   // which paint synchronously always report true, so refresh-cadence callers
   // behave exactly as before on them.
   bool displayCommitted() const;
+  uint8_t getLastActivationByte() const;
+  uint32_t getActivationCounter() const;
   void runMaintenance();
   bool hasPendingMaintenance() const;
   void controllerIdle();

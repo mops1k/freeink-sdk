@@ -82,6 +82,8 @@ class Ssd1677Driver : public PanelDriver {
  public:
   explicit Ssd1677Driver(const Ssd1677Config& cfg = ssd1677DefaultConfig());
 
+  uint8_t lastActivationByte() const override { return _lastActivationByte; }
+  uint32_t activationCounter() const override { return _activationCounter; }
   uint32_t spiHz() const override;
   BusyPolarity busyPolarity() const override { return BusyPolarity::ActiveHigh; }
   PanelGeometry geometry() const override;
@@ -152,6 +154,8 @@ class Ssd1677Driver : public PanelDriver {
   bool _mirrorX = false;
   bool _mirrorY = false;
 
+  uint8_t _lastActivationByte = 0;
+  uint32_t _activationCounter = 0;
   bool _isScreenOn = false;
   bool _inGrayscaleMode = false;
   bool _customLutActive = false;

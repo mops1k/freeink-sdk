@@ -32,6 +32,9 @@ struct PanelGeometry {
 class PanelDriver {
  public:
   virtual ~PanelDriver() = default;
+  // Diagnostics: actual pixel-update activation, excluding power-only commands.
+  virtual uint8_t lastActivationByte() const { return 0; }
+  virtual uint32_t activationCounter() const { return 0; }
 
   // --- bus configuration (consumed by the facade before begin()) ---
   virtual uint32_t spiHz() const = 0;

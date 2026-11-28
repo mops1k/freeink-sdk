@@ -470,6 +470,8 @@ void Ssd1677Driver::refresh(EpdBus& bus, RefreshMode mode, bool turnOff, bool as
     }
     bus.cmd(CMD_DISPLAY_UPDATE_CTRL2);
     bus.data(seqOverride);
+    _lastActivationByte = seqOverride;
+    ++_activationCounter;
     bus.cmd(CMD_MASTER_ACTIVATION);
     if (!async) bus.waitRefreshComplete("refresh");
     // Only sequences carrying the low two disable bits physically power down.
@@ -503,6 +505,8 @@ void Ssd1677Driver::refresh(EpdBus& bus, RefreshMode mode, bool turnOff, bool as
     _isScreenOn = !turnOff;
     bus.cmd(CMD_DISPLAY_UPDATE_CTRL2);
     bus.data(ctrl2);
+    _lastActivationByte = ctrl2;
+    ++_activationCounter;
     bus.cmd(CMD_MASTER_ACTIVATION);
     if (!async) bus.waitRefreshComplete("refresh");
     setCustomLut(bus, false, nullptr);
@@ -541,6 +545,8 @@ void Ssd1677Driver::refresh(EpdBus& bus, RefreshMode mode, bool turnOff, bool as
 
   bus.cmd(CMD_DISPLAY_UPDATE_CTRL2);
   bus.data(displayMode);
+  _lastActivationByte = displayMode;
+  ++_activationCounter;
   bus.cmd(CMD_MASTER_ACTIVATION);
   if (!async) bus.waitRefreshComplete("refresh");
   if (boardLut) setCustomLut(bus, false, nullptr);
@@ -833,6 +839,8 @@ void Ssd1677Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, co
     bus.data(CTRL1_NORMAL);
     bus.cmd(CMD_DISPLAY_UPDATE_CTRL2);
     bus.data(0xCC);  // CLOCK_ON|ANALOG_ON|MODE_SELECT|DISPLAY_START
+    _lastActivationByte = 0xCC;
+    ++_activationCounter;
     bus.cmd(CMD_MASTER_ACTIVATION);
     bus.waitRefreshComplete("factory_gray");
     _isScreenOn = true;
