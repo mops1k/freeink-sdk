@@ -25,10 +25,15 @@ namespace freeink {
 
 class SdmmcBlockDevice : public FsBlockDeviceInterface {
  public:
+  enum class BeginError : uint8_t { None, CardNotDetected, CardCommunicationFailure, Unknown };
+
   // Bring up the SDMMC host + slot from the board's pin map and initialise the
   // card. Returns false (and leaves the device unusable) on any failure.
   bool begin(const BoardConfig::SdmmcPins& pins);
   void end() override;
+  BeginError beginError() const { return _beginError; }
+  bool hadReadError() const { return _readError; }
+  void clearReadError() { _readError = false; }
 
   bool isBusy() override { return false; }
   bool readSector(Sector_t sector, uint8_t* dst) override { return readSectors(sector, dst, 1); }
@@ -39,10 +44,16 @@ class SdmmcBlockDevice : public FsBlockDeviceInterface {
   bool syncDevice() override { return true; }
 
  private:
+  static constexpr size_t kSectorSize = 512;
+  static constexpr size_t kMaxTransferSectors = 8;
+
   // esp-idf's sdmmc_card_t is a typedef of an anonymous struct, so it can't be
   // forward-declared here (a `struct sdmmc_card_t;` tag is a different, conflicting
   // type). Hold it opaquely and cast in the .cpp, where the esp-idf header is included.
   void* _card = nullptr;
+  uint8_t* _dmaBuffer = nullptr;
+  BeginError _beginError = BeginError::Unknown;
+  bool _readError = false;
 };
 
 }  // namespace freeink

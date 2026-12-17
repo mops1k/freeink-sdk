@@ -15,14 +15,20 @@
 namespace freeink {
 
 bool SdmmcBlockDevice::begin(const BoardConfig::SdmmcPins& pins) {
+  _beginError = BeginError::Unknown;
+  _readError = false;
   if (pins.busWidth == 0) return false;
+  // The sleep path may hold the bus pads; a held pad ignores the slot setup.
+  for (const int8_t pin : {pins.clk, pins.cmd, pins.d0, pins.d1, pins.d2, pins.d3}) {
+    if (pin >= 0) gpio_hold_dis(static_cast<gpio_num_t>(pin));
+  }
 
   // Host config matches the OEM (recovered from app1's mountSD via Ghidra): full
   // default capability flags (0x37) with the actual width selected via slot.width
   // only, and the data clock at 40 MHz. The read timeouts we chased earlier were a
   // mount-sequencing problem, not a clock-margin one — see the retry loop below.
   sdmmc_host_t host = SDMMC_HOST_DEFAULT();
-  host.max_freq_khz = SDMMC_FREQ_DEFAULT;  // 40 MHz
+  host.max_freq_khz = SDMMC_FREQ_HIGHSPEED;  // 40 MHz (SDMMC_FREQ_DEFAULT is 20 MHz)
 
   // Slot pin map. The ESP32-S3 routes SDMMC through the GPIO matrix, so the data
   // and clock/command lines are assignable (unlike the classic ESP32's fixed slot).
@@ -63,11 +69,13 @@ bool SdmmcBlockDevice::begin(const BoardConfig::SdmmcPins& pins) {
     gpio_hold_dis(static_cast<gpio_num_t>(sdPwr));
     pinMode(sdPwr, OUTPUT);
   }
-  // DMA-capable bounce buffer for the sector-0 validation read. SdFat's own cache may
-  // live in PSRAM / at an unaligned address; a known-good internal-RAM buffer proves
-  // the data path on its own terms.
-  auto* probe = static_cast<uint8_t*>(heap_caps_malloc(512, MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
-  if (!probe) {
+  // Keep one DMA-capable bounce buffer for all block I/O. SdFat's own cache may
+  // live in PSRAM / at an unaligned address, while native SDMMC requires an
+  // internal-RAM DMA buffer. Limiting each transfer to eight sectors keeps the
+  // buffer bounded at 4 KiB and avoids heap churn on every read.
+  _dmaBuffer =
+      static_cast<uint8_t*>(heap_caps_malloc(kSectorSize * kMaxTransferSectors, MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
+  if (!_dmaBuffer) {
     free(card);
     sdmmc_host_deinit();
     return false;
@@ -79,6 +87,7 @@ bool SdmmcBlockDevice::begin(const BoardConfig::SdmmcPins& pins) {
   // 0x107; validating a real read here means _card is only published once genuine
   // block I/O works, and GPIO5 is left in the exact LOW state that read succeeded under.
   esp_err_t mountErr = ESP_FAIL;
+  bool lastFailureWasCardInit = false;
   for (int attempt = 0; attempt < 4; attempt++) {
     if (sdPwr >= 0) {
       digitalWrite(sdPwr, HIGH);
@@ -89,22 +98,27 @@ bool SdmmcBlockDevice::begin(const BoardConfig::SdmmcPins& pins) {
     esp_err_t e = sdmmc_card_init(&host, card);
     if (e != ESP_OK && card->csd.capacity == 0) {
       mountErr = e;  // failed before CSD — nothing to read; power-cycle and retry
+      lastFailureWasCardInit = true;
       continue;
     }
     // CSD is valid (capacity known); prove real block I/O before committing.
-    e = sdmmc_read_sectors(card, probe, 0, 1);
+    e = sdmmc_read_sectors(card, _dmaBuffer, 0, 1);
     mountErr = e;
+    lastFailureWasCardInit = false;
     if (e == ESP_OK) break;
   }
-  heap_caps_free(probe);
 
   if (mountErr != ESP_OK) {
+    _beginError = lastFailureWasCardInit ? BeginError::CardNotDetected : BeginError::CardCommunicationFailure;
     if (Serial)
       Serial.printf("[%lu] [SD] SDMMC mount failed after retries: %s\n", millis(), esp_err_to_name(mountErr));
+    heap_caps_free(_dmaBuffer);
+    _dmaBuffer = nullptr;
     free(card);
     sdmmc_host_deinit();
     return false;
   }
+  _beginError = BeginError::None;
   _card = card;
   return true;
 }
@@ -115,6 +129,10 @@ void SdmmcBlockDevice::end() {
     _card = nullptr;
     sdmmc_host_deinit();
   }
+  if (_dmaBuffer) {
+    heap_caps_free(_dmaBuffer);
+    _dmaBuffer = nullptr;
+  }
 }
 
 // esp-idf SDMMC uses DMA, which requires the transfer buffer to be in DMA-capable
@@ -122,25 +140,34 @@ void SdmmcBlockDevice::end() {
 // (PSRAM / arbitrary alignment), which makes sdmmc_read/write_sectors fail. Bounce
 // through a DMA-capable buffer. (heap_caps_aligned_alloc via MALLOC_CAP_DMA.)
 bool SdmmcBlockDevice::readSectors(Sector_t sector, uint8_t* dst, size_t ns) {
-  if (!_card) return false;
-  const size_t bytes = ns * 512u;
-  auto* bounce = static_cast<uint8_t*>(heap_caps_malloc(bytes, MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
-  if (!bounce) return false;
-  const esp_err_t e = sdmmc_read_sectors(static_cast<sdmmc_card_t*>(_card), bounce, sector, ns);
-  if (e == ESP_OK) memcpy(dst, bounce, bytes);
-  heap_caps_free(bounce);
-  return e == ESP_OK;
+  if (!_card || !_dmaBuffer || !dst || ns == 0) return false;
+  while (ns > 0) {
+    const size_t count = ns > kMaxTransferSectors ? kMaxTransferSectors : ns;
+    const size_t bytes = count * kSectorSize;
+    if (sdmmc_read_sectors(static_cast<sdmmc_card_t*>(_card), _dmaBuffer, sector, count) != ESP_OK) {
+      _readError = true;
+      return false;
+    }
+    memcpy(dst, _dmaBuffer, bytes);
+    sector += count;
+    dst += bytes;
+    ns -= count;
+  }
+  return true;
 }
 
 bool SdmmcBlockDevice::writeSectors(Sector_t sector, const uint8_t* src, size_t ns) {
-  if (!_card) return false;
-  const size_t bytes = ns * 512u;
-  auto* bounce = static_cast<uint8_t*>(heap_caps_malloc(bytes, MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
-  if (!bounce) return false;
-  memcpy(bounce, src, bytes);
-  const esp_err_t e = sdmmc_write_sectors(static_cast<sdmmc_card_t*>(_card), bounce, sector, ns);
-  heap_caps_free(bounce);
-  return e == ESP_OK;
+  if (!_card || !_dmaBuffer || !src || ns == 0) return false;
+  while (ns > 0) {
+    const size_t count = ns > kMaxTransferSectors ? kMaxTransferSectors : ns;
+    const size_t bytes = count * kSectorSize;
+    memcpy(_dmaBuffer, src, bytes);
+    if (sdmmc_write_sectors(static_cast<sdmmc_card_t*>(_card), _dmaBuffer, sector, count) != ESP_OK) return false;
+    sector += count;
+    src += bytes;
+    ns -= count;
+  }
+  return true;
 }
 
 Sector_t SdmmcBlockDevice::sectorCount() {
